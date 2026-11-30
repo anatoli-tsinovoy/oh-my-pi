@@ -20,9 +20,9 @@ rtc.workspace = true
 tokio.workspace = true
 webrtc.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# dlopen/dlsym for the PulseAudio and ALSA backends: no link-time dependency
-# on libpulse/libasound, so the prebuilt addon loads on systems without them.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# dlopen/dlsym for the PulseAudio and ALSA backends on Linux, and PulseAudio
+# on Android: no link-time dependency on libpulse/libasound.
 libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
