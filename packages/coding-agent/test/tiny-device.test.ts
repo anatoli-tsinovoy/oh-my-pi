@@ -8,13 +8,20 @@ import {
 	tinyModelDeviceSettingToEnv,
 } from "@oh-my-pi/pi-coding-agent/tiny/device";
 
-const loadOrder = (device: string | undefined) => tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference(device));
+const loadOrder = (device: string | undefined, platform = process.platform) =>
+	tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference(device), platform);
 
 describe("tiny model device selection", () => {
-	it("defaults to CPU-only inference on every platform, as an explicit CPU run does", () => {
+	it("defaults to the platform's CPU-compatible backend, as an explicit CPU run does", () => {
 		for (const device of [undefined, " cpu "]) {
 			expect(resolveTinyModelDevicePreference(device).device).toBe("cpu");
-			expect(loadOrder(device)).toEqual(["cpu"]);
+			expect(loadOrder(device)).toEqual(process.platform === "android" ? ["wasm"] : ["cpu"]);
+		}
+	});
+
+	it("selects WASM only on Android for every device preference", () => {
+		for (const device of [undefined, "cpu", "auto", "webgpu", "cuda", "mlx"]) {
+			expect(loadOrder(device, "android")).toEqual(["wasm"]);
 		}
 	});
 

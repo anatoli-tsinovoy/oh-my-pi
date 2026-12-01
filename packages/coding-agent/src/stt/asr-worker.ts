@@ -23,6 +23,7 @@ import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-pr
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
 import {
 	getSttModelSpec,
+	resolveSttModelSpec,
 	type SherpaSttModelSpec,
 	type SttModel,
 	type SttModelKey,
@@ -101,6 +102,7 @@ interface TransformersRuntime {
 			device: TinyModelDevice;
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
+			session_options?: { graphOptimizationLevel: "disabled" };
 		},
 	) => Promise<AutomaticSpeechRecognitionPipeline>;
 }
@@ -144,6 +146,7 @@ async function loadPipelineOnDevice(
 		device,
 		dtype: sttModelDtypeOverride ?? spec.dtype,
 		progress_callback: info => sendProgress(transport, requestId, modelKey, info),
+		session_options: process.platform === "android" ? { graphOptimizationLevel: "disabled" } : undefined,
 	});
 }
 
@@ -156,7 +159,7 @@ async function loadPipelineWithDeviceFallback(
 ): Promise<{ pipeline: AutomaticSpeechRecognitionPipeline; device: TinyModelDevice }> {
 	const devices = tinyModelDeviceLoadOrder(sttModelDevicePreference);
 	if (devices[0] !== sttModelDevicePreference.device) {
-		sendLog(transport, "warn", "stt: requested device is unsafe in the worker; using CPU", {
+		sendLog(transport, "warn", "stt: requested device is unavailable in this worker; using compatible backend", {
 			modelKey,
 			repo: spec.repo,
 			requestedDevice: sttModelDevicePreference.device,
@@ -419,34 +422,39 @@ async function loadSherpaModel(
 	return model;
 }
 
+function resolveWorkerModel(modelKey: SttModelKey): SttModel {
+	if (!getSttModelSpec(modelKey)) throw new Error(`Unknown stt model: ${modelKey}`);
+	return resolveSttModelSpec(modelKey);
+}
+
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {
-	const spec = getSttModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
-	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
+	const spec = resolveWorkerModel(modelKey);
+	const resolvedModelKey = spec.key;
+	const cached = replayCachedReady(models, resolvedModelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
 	const loading = Promise.all([
 		spec.engine === "sherpa"
-			? loadSherpaModel(spec, modelKey, transport, requestId)
-			: loadTransformersModel(spec, modelKey, transport, requestId),
+			? loadSherpaModel(spec, resolvedModelKey, transport, requestId)
+			: loadTransformersModel(spec, resolvedModelKey, transport, requestId),
 		// Prefetch the live-session VAD with the model so the first recording never waits on it.
-		needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId),
+		needsEndpointer(spec) && ensureVadModel(resolvedModelKey, transport, requestId),
 	]);
 	const loaded = loading.then(
 		([model]) => {
 			transport.send({
 				type: "progress",
 				id: requestId,
-				event: { modelKey, status: "ready", task: ASR_TASK, model: spec.repo },
+				event: { modelKey: resolvedModelKey, status: "ready", task: ASR_TASK, model: spec.repo },
 			});
 			return model;
 		},
 		error => {
-			models.delete(modelKey);
+			models.delete(resolvedModelKey);
 			throw error;
 		},
 	);
-	models.set(modelKey, loaded);
+	models.set(resolvedModelKey, loaded);
 	return loaded;
 }
 
@@ -492,9 +500,8 @@ async function transcribeAudio(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	const spec = getSttModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
-	const model = await loadModel(modelKey, transport, requestId);
+	const spec = resolveWorkerModel(modelKey);
+	const model = await loadModel(spec.key, transport, requestId);
 	return runOnModel(() => decodeSegment(model, spec, audio, language));
 }
 
@@ -549,11 +556,14 @@ function startStreamingSession(
 	transport: SttTransport,
 	request: Extract<SttWorkerInbound, { type: "stream_start" }>,
 ): void {
-	const spec = getSttModelSpec(request.modelKey);
-	if (!spec) {
-		transport.send({ type: "error", id: request.id, error: `Unknown stt model: ${request.modelKey}` });
+	let spec: SttModel;
+	try {
+		spec = resolveWorkerModel(request.modelKey);
+	} catch (error) {
+		transport.send({ type: "error", id: request.id, error: errorText(error) });
 		return;
 	}
+	const modelKey = spec.key;
 	// Defer loading until the session is registered; filter download callbacks too.
 	const sessionTransport: SttTransport = {
 		...transport,
@@ -565,9 +575,9 @@ function startStreamingSession(
 		id: request.id,
 		spec,
 		language: request.language,
-		model: Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id)),
+		model: Promise.resolve().then(() => loadModel(modelKey, sessionTransport, request.id)),
 		endpointer: needsEndpointer(spec)
-			? Promise.resolve().then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
+			? Promise.resolve().then(() => createEndpointer(modelKey, sessionTransport, request.id))
 			: undefined,
 		audioQueue: [],
 		lastPartial: "",

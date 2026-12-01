@@ -1,5 +1,9 @@
 import type { TinyModelDtype } from "../tiny/dtype";
 
+function getRuntimePlatform(): string {
+	return (globalThis as typeof globalThis & { process?: { platform?: string } }).process?.platform ?? "";
+}
+
 /**
  * On-device speech-to-text model registry. Each tier maps a stable settings key
  * onto a locally-runnable ASR model and the engine that loads it:
@@ -148,13 +152,16 @@ export const STT_MODELS = [
 ] as const satisfies readonly SttModelSpec[];
 
 /**
- * SoTA default — Fluid Speech Pro (sherpa-onnx), a post-trained Parakeet TDT
- * 0.6B v3: #2 open model on the Open ASR Leaderboard and the best under 1B,
- * decoding dictation dozens of times faster than real time on a CPU.
+ * Desktop SoTA default — Fluid Speech Pro, a post-trained Parakeet TDT 0.6B v3.
  */
 export const DEFAULT_STT_MODEL_KEY = "fluid-speech-pro";
 
 export type SttModelKey = (typeof STT_MODELS)[number]["key"];
+
+/** Android cannot load sherpa-onnx's native Node addon. */
+export function getDefaultSttModelKey(platformName: string = getRuntimePlatform()): SttModelKey {
+	return platformName === "android" ? "whisper-base" : DEFAULT_STT_MODEL_KEY;
+}
 
 /** A concrete entry from {@link STT_MODELS}; `key` is the literal tier union. */
 export type SttModel = (typeof STT_MODELS)[number];
@@ -177,11 +184,15 @@ const STT_MODEL_VALUES_MATCH_REGISTRY: MissingSttModelValue extends never
 	: never = true;
 void STT_MODEL_VALUES_MATCH_REGISTRY;
 
-export const STT_MODEL_OPTIONS = STT_MODELS.map(({ key, label, description }) => ({
-	value: key,
-	label,
-	description,
-})) satisfies ReadonlyArray<{ value: SttModelKey; label: string; description: string }>;
+export function getSttModelOptions(
+	platformName: string = getRuntimePlatform(),
+): ReadonlyArray<{ value: SttModelKey; label: string; description: string }> {
+	return STT_MODELS.filter(model => platformName !== "android" || model.engine !== "sherpa").map(
+		({ key, label, description }) => ({ value: key, label, description }),
+	);
+}
+
+export const STT_MODEL_OPTIONS = getSttModelOptions();
 
 export function isSttModelKey(value: string): value is SttModelKey {
 	return STT_MODELS.some(model => model.key === value);
@@ -191,7 +202,9 @@ export function getSttModelSpec(key: string): SttModel | undefined {
 	return STT_MODELS.find(model => model.key === key);
 }
 
-/** Resolve a catalog model id, falling back to the SoTA default when unknown. */
-export function resolveSttModelSpec(key: string | undefined): SttModel {
-	return (key !== undefined ? getSttModelSpec(key) : undefined) ?? getSttModelSpec(DEFAULT_STT_MODEL_KEY)!;
+/** Resolve a catalog model id, falling back to a platform-compatible default. */
+export function resolveSttModelSpec(key: string | undefined, platformName: string = getRuntimePlatform()): SttModel {
+	const model = key !== undefined ? getSttModelSpec(key) : undefined;
+	if (model !== undefined && (platformName !== "android" || model.engine !== "sherpa")) return model;
+	return getSttModelSpec(getDefaultSttModelKey(platformName))!;
 }

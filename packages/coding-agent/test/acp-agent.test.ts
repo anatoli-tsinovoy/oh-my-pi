@@ -62,9 +62,12 @@ import {
 	zSessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
+import { usePlatformEnv } from "./helpers/ucodingagen14";
 
 import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+
+const setPlatform = usePlatformEnv([]);
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -977,6 +980,7 @@ describe("ACP agent", () => {
 
 	it("lists role selectors for ACP mobile voice settings", async () => {
 		const harness = await createHarness();
+		setPlatform("linux");
 		const result = (await harness.agent.extMethod("speech.models.list", {})) as Record<string, unknown> & {
 			speechToText: { models: Array<{ value: string }> };
 			textToSpeech: { models: Array<{ value: string; voices: unknown[] }>; voices: unknown[] };
@@ -1017,6 +1021,23 @@ describe("ACP agent", () => {
 		expect(result.textToSpeech.models[0]?.voices).toEqual(result.textToSpeech.voices);
 		// Speed presets are numbers so clients can write them straight into the numeric settings.
 		expect(result.textToSpeech.speeds.map(speed => speed.value)).toEqual([0.8, 0.9, 1, 1.1, 1.2, 1.3]);
+	});
+
+	it("advertises only Whisper dictation and keeps Phonon speech on Android", async () => {
+		const harness = await createHarness();
+		setPlatform("android");
+		const speech = await harness.agent.extMethod("speech.models.list", {});
+		expect(speech).toMatchObject({
+			defaults: { speechToTextModel: "local/whisper-base", textToSpeechModel: "local/phonon-31m" },
+			speechToText: {
+				defaultValue: "local/whisper-base",
+				models: [
+					{ value: "local/whisper-base" },
+					{ value: "local/whisper-small" },
+					{ value: "local/whisper-large-v3-turbo" },
+				],
+			},
+		});
 	});
 
 	it("accepts OMP extension methods and rejects unknown unprefixed methods", async () => {
