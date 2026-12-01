@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ensureOnnxRuntimeCudaProviders, formatOnnxRuntimeCudaDiagnostics } from "../src/subprocess/worker-runtime";
+import {
+	ensureOnnxRuntimeCudaProviders,
+	formatOnnxRuntimeCudaDiagnostics,
+	TRANSFORMERS_PACKAGE,
+	transformersRuntimePlan,
+} from "../src/subprocess/worker-runtime";
 
 const tempDirs: string[] = [];
 const CUDA_PROVIDER_FILES = [
@@ -37,6 +42,28 @@ async function makeRuntimeWithOnnxInstallScript(): Promise<string> {
 	);
 	return runtimeDir;
 }
+
+describe("Transformers runtime selection", () => {
+	it("routes Android through local ONNX Web WASM and isolates its side cache", () => {
+		expect(transformersRuntimePlan("android")).toEqual({
+			entrySpecifier: `${TRANSFORMERS_PACKAGE}/dist/transformers.web.js`,
+			runtimeSubdir: "android-wasm",
+			overrides: {
+				"onnxruntime-node": "npm:onnxruntime-common@1.24.3",
+				sharp: "npm:is-even@1.0.0",
+			},
+			wasmBinarySpecifier: "onnxruntime-web/ort-wasm-simd-threaded.wasm",
+			wasmModuleSpecifier: "onnxruntime-web/ort-wasm-simd-threaded.mjs",
+		});
+	});
+
+	it("keeps the native desktop runtime plan unchanged", () => {
+		expect(transformersRuntimePlan("linux")).toEqual({
+			entrySpecifier: TRANSFORMERS_PACKAGE,
+			trustedDependencies: ["onnxruntime-node"],
+		});
+	});
+});
 
 describe("tiny runtime CUDA provider repair", () => {
 	it.each(["cuda", "auto", "gpu"] as const)("installs cuda12 provider files for %s", async device => {
