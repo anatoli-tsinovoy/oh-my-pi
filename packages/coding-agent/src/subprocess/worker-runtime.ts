@@ -29,6 +29,32 @@ import type { ProgressInfo } from "./transformers-types";
 export const TRANSFORMERS_PACKAGE = "@huggingface/transformers";
 /** Exact Transformers.js version installed on first use by the speech and tiny workers. */
 export const TRANSFORMERS_VERSION = "4.3.2";
+
+export interface TransformersRuntimePlan {
+	entrySpecifier: string;
+	runtimeSubdir?: string;
+	overrides?: Record<string, string>;
+	trustedDependencies?: string[];
+	wasmBinarySpecifier?: string;
+	wasmModuleSpecifier?: string;
+}
+
+/** Keep Android's WASM graph isolated from a previously installed native runtime. */
+export function transformersRuntimePlan(platform: string = process.platform): TransformersRuntimePlan {
+	if (platform !== "android") {
+		return { entrySpecifier: TRANSFORMERS_PACKAGE, trustedDependencies: ["onnxruntime-node"] };
+	}
+	return {
+		entrySpecifier: `${TRANSFORMERS_PACKAGE}/dist/transformers.web.js`,
+		runtimeSubdir: "android-wasm",
+		overrides: {
+			"onnxruntime-node": "npm:onnxruntime-common@1.24.3",
+			sharp: "npm:is-even@1.0.0",
+		},
+		wasmBinarySpecifier: "onnxruntime-web/ort-wasm-simd-threaded.wasm",
+		wasmModuleSpecifier: "onnxruntime-web/ort-wasm-simd-threaded.mjs",
+	};
+}
 const ONNX_RUNTIME_NODE_PACKAGE = "onnxruntime-node";
 const ONNX_RUNTIME_CUDA_INSTALL = "cuda12";
 const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
@@ -248,10 +274,50 @@ async function prepareInstalledRuntime(runtimeDir: string, packageName: string):
 
 // ── Transformers runtime loader ─────────────────────────────────────
 
+interface TransformersCache {
+	match(request: string): Promise<Response | undefined>;
+	put(
+		request: string,
+		response: Response,
+		progress?: (data: { progress: number; loaded: number; total: number }) => void,
+	): Promise<void>;
+}
+
+interface TransformersWasmEnvironment {
+	numThreads?: number;
+	proxy?: boolean;
+	wasmBinary?: Uint8Array;
+	wasmPaths?: { mjs: string };
+}
+
 /** The subset of the Transformers.js module surface {@link configureTransformers} touches. */
 interface ConfigurableTransformers {
-	env: { cacheDir?: string; allowLocalModels?: boolean; logLevel?: unknown };
+	env: {
+		cacheDir?: string;
+		allowLocalModels?: boolean;
+		logLevel?: unknown;
+		backends?: { onnx?: { wasm?: TransformersWasmEnvironment } };
+		useCustomCache?: boolean;
+		customCache?: TransformersCache;
+	};
 	LogLevel: { ERROR: unknown };
+}
+
+function loadAndroidTransformers<T extends ConfigurableTransformers>(require_: NodeRequire, entry: string): T {
+	const release = process.release;
+	const descriptor = Object.getOwnPropertyDescriptor(release, "name");
+	Object.defineProperty(release, "name", {
+		configurable: true,
+		enumerable: descriptor?.enumerable ?? true,
+		writable: true,
+		value: "bun",
+	});
+	try {
+		return { ...(require_(entry) as T) };
+	} finally {
+		if (descriptor) Object.defineProperty(release, "name", descriptor);
+		else Reflect.deleteProperty(release, "name");
+	}
 }
 
 export interface TransformersRuntimeMetadata {
@@ -362,10 +428,79 @@ export async function formatOnnxRuntimeCudaDiagnostics(
 	return lines.join("\n");
 }
 
-function configureTransformers<T extends ConfigurableTransformers>(transformers: T): T {
-	transformers.env.cacheDir = getTinyModelsCacheDir();
+function transformersCachePath(cacheDir: string, request: string): string | null {
+	let relative = request;
+	try {
+		const url = new URL(request);
+		const match = /^\/(.+?)\/resolve\/[^/]+\/(.+)$/.exec(url.pathname);
+		if (!match) return null;
+		relative = `${match[1]}/${match[2]}`;
+	} catch {
+		relative = relative.replace(/^\/models\//, "");
+	}
+	const normalized = path.posix.normalize(relative).replace(/^\/+/, "");
+	if (!normalized || normalized === ".." || normalized.startsWith("../")) return null;
+	return path.join(cacheDir, ...normalized.split("/"));
+}
+
+function createTransformersFileCache(cacheDir: string): TransformersCache {
+	return {
+		async match(request) {
+			const file = transformersCachePath(cacheDir, request);
+			if (!file || !(await Bun.file(file).exists())) return undefined;
+			return new Response(Bun.file(file));
+		},
+		async put(request, response, progress) {
+			const file = transformersCachePath(cacheDir, request);
+			if (!file) throw new Error(`Unsupported Transformers cache key: ${request}`);
+			const temporary = `${file}.part.${process.pid}.${crypto.randomUUID()}`;
+			const total = Number(response.headers.get("content-length")) || 0;
+			await fsp.mkdir(path.dirname(temporary), { recursive: true });
+			const reader = response.body?.getReader();
+			if (!reader) throw new Error(`Transformers download returned no body for ${request}`);
+			const sink = Bun.file(temporary).writer();
+			let loaded = 0;
+			let completed = false;
+			try {
+				for (;;) {
+					const chunk = await reader.read();
+					if (chunk.done) break;
+					await sink.write(chunk.value);
+					loaded += chunk.value.byteLength;
+					progress?.({ progress: total > 0 ? (loaded / total) * 100 : 0, loaded, total });
+				}
+				await sink.end();
+				await fsp.rename(temporary, file);
+				completed = true;
+			} finally {
+				if (!completed) {
+					await reader.cancel().catch(() => undefined);
+					await Promise.resolve(sink.end()).catch(() => undefined);
+					await fsp.rm(temporary, { force: true }).catch(() => undefined);
+				}
+			}
+		},
+	};
+}
+
+function configureTransformers<T extends ConfigurableTransformers>(
+	transformers: T,
+	androidWasm?: { binary: Uint8Array; module: string },
+): T {
+	const cacheDir = getTinyModelsCacheDir();
+	transformers.env.cacheDir = cacheDir;
 	transformers.env.allowLocalModels = false;
 	transformers.env.logLevel = transformers.LogLevel.ERROR;
+	if (androidWasm) {
+		const onnx = ((transformers.env.backends ??= {}).onnx ??= {});
+		const wasm = (onnx.wasm ??= {});
+		wasm.numThreads = 1;
+		wasm.proxy = false;
+		wasm.wasmBinary = androidWasm.binary;
+		wasm.wasmPaths = { mjs: androidWasm.module };
+		transformers.env.useCustomCache = true;
+		transformers.env.customCache = createTransformersFileCache(cacheDir);
+	}
 	return transformers;
 }
 
@@ -400,13 +535,17 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 	modelKey: K,
 	runtimeDir: () => string,
 ): Promise<T> {
+	const plan = transformersRuntimePlan();
 	return holder
 		.load(async () => {
+			const baseRuntimeDir = runtimeDir();
+			const selectedRuntimeDir = plan.runtimeSubdir ? path.join(baseRuntimeDir, plan.runtimeSubdir) : baseRuntimeDir;
 			const installedDir = await ensureRuntimeInstalled({
-				runtimeDir: runtimeDir(),
+				runtimeDir: selectedRuntimeDir,
 				install: {
 					dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
-					trustedDependencies: ["onnxruntime-node"],
+					overrides: plan.overrides,
+					trustedDependencies: plan.trustedDependencies,
 				},
 				// A failed install can leave transformers extracted without onnxruntime-node
 				// (its postinstall downloads native binaries); probe both so it reinstalls.
@@ -423,18 +562,34 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 					}),
 			});
 			let cudaRepairError: string | undefined;
-			try {
-				await ensureOnnxRuntimeCudaProviders(installedDir);
-			} catch (repairError) {
-				// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
-				// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
-				// diagnostics attached to the runtime metadata.
-				cudaRepairError = errorMessage(repairError);
+			const android = plan.runtimeSubdir !== undefined;
+			if (!android) {
+				try {
+					await ensureOnnxRuntimeCudaProviders(installedDir);
+				} catch (repairError) {
+					// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
+					// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
+					// diagnostics attached to the runtime metadata.
+					cudaRepairError = errorMessage(repairError);
+				}
 			}
-			const entry = await prepareInstalledRuntime(installedDir, TRANSFORMERS_PACKAGE);
+			const entry = await prepareInstalledRuntime(installedDir, plan.entrySpecifier);
+			const nodeModules = path.join(installedDir, "node_modules");
 			const require_ = createRequire(entry);
-			return attachTransformersRuntimeMetadata(configureTransformers(require_(entry) as T), {
-				__ompRuntimeNodeModules: path.join(installedDir, "node_modules"),
+			const wasmPath = plan.wasmBinarySpecifier
+				? resolveRuntimeModule(nodeModules, plan.wasmBinarySpecifier)
+				: undefined;
+			const wasmModule = plan.wasmModuleSpecifier
+				? resolveRuntimeModule(nodeModules, plan.wasmModuleSpecifier)
+				: undefined;
+			if (android && (!wasmPath || !wasmModule)) {
+				throw new Error(`Unable to resolve onnxruntime-web runtime at ${nodeModules}`);
+			}
+			const androidWasm =
+				wasmPath && wasmModule ? { binary: await Bun.file(wasmPath).bytes(), module: wasmModule } : undefined;
+			const loaded = android ? loadAndroidTransformers<T>(require_, entry) : (require_(entry) as T);
+			return attachTransformersRuntimeMetadata(configureTransformers(loaded, androidWasm), {
+				__ompRuntimeNodeModules: nodeModules,
 				__ompTransformersEntry: entry,
 				__ompCudaRepairError: cudaRepairError,
 			});
