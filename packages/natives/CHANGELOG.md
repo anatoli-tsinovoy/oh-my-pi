@@ -5,6 +5,7 @@
 ### Added
 
 - Added an explicit Android ARM64 native cross-build using the Android NDK (API level 28) for standalone Termux binaries.
+- Added Android ARM64 audio capture and playback through Termux PulseAudio.
 
 ### Changed
 
