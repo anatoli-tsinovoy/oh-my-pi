@@ -152,19 +152,21 @@ function harness() {
 		},
 		onMessage: handler => {
 			receive = handler;
-			return () => {};
+			return () => { };
 		},
 	};
 	startSttWorker(transport);
 	const send = (message: SttWorkerInbound) => receive(message);
 	const waitFor = (type: SttWorkerOutbound["type"], id: string) => {
-		const { promise, resolve } = Promise.withResolvers<SttWorkerOutbound>();
+		const { promise, resolve, reject } = Promise.withResolvers<SttWorkerOutbound>();
 		const check = () => {
-			const event = events.find(item => item.type === type && "id" in item && item.id === id);
-			if (event) {
-				listeners.delete(check);
-				resolve(event);
-			}
+			const event = events.find(
+				item => "id" in item && item.id === id && (item.type === type || item.type === "error"),
+			);
+			if (!event) return;
+			listeners.delete(check);
+			if (event.type === "error" && type !== "error") reject(new Error(event.error));
+			else resolve(event);
 		};
 		listeners.add(check);
 		check();
@@ -229,11 +231,13 @@ beforeEach(() => {
 	// Do not leave a fake native runtime cached for other test files.
 	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
 	const specs = new Map([
-		[key, onlineSpec],
-		[offlineKey, offlineSpec],
-		[limitedKey, limitedSpec],
+		[key, { ...onlineSpec, key }],
+		[offlineKey, { ...offlineSpec, key: offlineKey }],
+		[limitedKey, { ...limitedSpec, key: limitedKey }],
 	]);
-	spyOn(registry, "getSttModelSpec").mockImplementation(requested => specs.get(requested as registry.SttModelKey));
+	spyOn(registry, "getSttModelSpec").mockImplementation(
+		requested => specs.get(requested as registry.SttModelKey) as registry.SttModel | undefined,
+	);
 	spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
 	spyOn(fs, "mkdir").mockResolvedValue(undefined);
 	spyOn(fs, "stat").mockResolvedValue(presentFile);
@@ -548,9 +552,8 @@ describe("Whisper language detection in live sessions", () => {
 	beforeEach(() => {
 		// A fresh key per test: the worker keeps loaded models warm.
 		whisperKey = `whisper-worker-test-${nextKey}` as registry.SttModelKey;
-		spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
-			requested === whisperKey ? whisperSpec : undefined,
-		);
+		const spec = { ...whisperSpec, key: whisperKey } as registry.SttModel;
+		spyOn(registry, "getSttModelSpec").mockImplementation(requested => (requested === whisperKey ? spec : undefined));
 	});
 
 	it("pins the session language on the first utterance with words, not on noise", async () => {

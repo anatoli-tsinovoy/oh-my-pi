@@ -190,7 +190,19 @@ export class STTController {
 			if (!online && (await isSttModelCached(modelKey))) {
 				this.#warmModel(modelKey);
 			} else {
-				await downloadSttModel(modelKey, undefined, { signal });
+				let wroteStatus = false;
+				try {
+					await downloadSttModel(
+						modelKey,
+						progress => {
+							wroteStatus = true;
+							options.showStatus(`Downloading speech model ${progress.label} (${progress.percent}%)`);
+						},
+						{ signal },
+					);
+				} finally {
+					if (wroteStatus) options.showStatus("");
+				}
 			}
 			this.#resolvedModelKey = modelKey;
 			return modelKey;

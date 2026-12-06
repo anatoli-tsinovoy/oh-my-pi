@@ -14,7 +14,7 @@ import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { downloadSttModel, isSttModelCached } from "../stt/downloader";
-import { isSttModelKey, STT_MODEL_OPTIONS } from "../stt/models";
+import { getSttModelOptions, isSttModelKey, resolveSttModelSpec } from "../stt/models";
 import { downloadTtsModel, isTtsLocalModelKey, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
 import { selectStandaloneItem } from "../ui/apps/standalone-picker";
 
@@ -141,7 +141,9 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 				.filter(model => model.provider === "local")
 				.map(model => model.id),
 		);
-	const sttOptions = STT_MODEL_OPTIONS.filter(option => localRoleModelIds("dictation").has(option.value));
+	const dictationIds = localRoleModelIds("dictation");
+	const sttOptions = getSttModelOptions().filter(option => dictationIds.has(option.value));
+	const currentSttModelKey = () => resolveSttModelSpec(resolveLocalSpeechModelId("dictation", settings, registry)).key;
 	const ttsOptions = TTS_LOCAL_MODELS.filter(model => localRoleModelIds("speech").has(model.key)).map(
 		({ key, label, description }) => ({ value: key, label, description }),
 	);
@@ -149,13 +151,13 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 	return [
 		{
 			name: "Speech-to-Text model",
-			isReady: () => isSttModelCached(resolveLocalSpeechModelId("dictation", settings, registry)),
+			isReady: () => isSttModelCached(currentSttModelKey()),
 			status: async () => {
-				const key = resolveLocalSpeechModelId("dictation", settings, registry);
+				const key = currentSttModelKey();
 				return (await isSttModelCached(key)) ? key : `${key} — not downloaded`;
 			},
 			pick: async () => {
-				const current = resolveLocalSpeechModelId("dictation", settings, registry);
+				const current = currentSttModelKey();
 				const chosen = await selectStandaloneItem("Speech-to-Text model", sttOptions, {
 					currentValue: current,
 					noun: "models",
@@ -168,7 +170,7 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 				return true;
 			},
 			ensure: onProgress =>
-				downloadSttModel(resolveLocalSpeechModelId("dictation", settings, registry), progress =>
+				downloadSttModel(currentSttModelKey(), progress =>
 					onProgress({ stage: `Downloading ${progress.label} model`, percent: progress.percent }),
 				),
 		},
