@@ -7,9 +7,6 @@
  *
  * `OMP_NATIVE_CARGO_PROFILE` selects the cargo profile (default `local`:
  * incremental, unstripped). Image builds set `ci` for a stripped addon.
- *
- * `OMP_NATIVE_FEATURES` passes extra cargo features to `napi build --features`
- * (e.g. `wayland-pipewire`). Cargo path only; Bazel builds ignore it.
  */
 
 import * as fsSync from "node:fs";
@@ -17,7 +14,7 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { $ } from "bun";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
+import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
 import { generateEnumExports } from "./gen-enums";
 
@@ -59,20 +56,73 @@ if (process.platform === "win32" && (!Bun.which("cmake") || !Bun.which("ninja"))
 }
 
 const repoRoot = path.join(import.meta.dir, "../../..");
-const rustDir = path.join(repoRoot, "crates/pi-natives");
+const rustDir = path.join(repoRoot, "crates/natives");
 const nativeDir = path.join(import.meta.dir, "../native");
 const packageJsonPath = path.join(import.meta.dir, "../package.json");
+// napi-rs omits desktop and clipboard modules guarded out for the target.
+// Keep their platform-neutral root declarations and referenced-type closure so
+// generated declarations and ESM exports retain the package's public shape.
+const PLATFORM_NEUTRAL_BINDING_NAMES: Record<string, true> = {
+	DesktopSession: true,
+	ClipboardImage: true,
+	copyToClipboard: true,
+	readImageFromClipboard: true,
+	readTextFromClipboard: true,
+};
 
-const localAddon = resolveLocalHostAddon({
-	platform: process.platform,
-	arch: process.arch,
-	avx2: detectHostAvx2Support(),
-});
-const effectiveVariant = localAddon.x64Variant;
-const variantSuffix = effectiveVariant ? `-${effectiveVariant}` : "";
+const DECLARATION_START_RE = /^export (?:declare )?(?:class|function|(?:const )?enum|interface|type)\s+(\w+)/;
 
-// Pin Rust target-cpu so x64 baseline/modern variants get a reproducible ISA floor
-// instead of inheriting the host CPU when RUSTFLAGS is unset. Non-x64 builds keep
+function declarationBlocks(dts: string): Map<string, string> {
+	const lines = dts.split("\n");
+	const starts: Array<{ name: string; line: number }> = [];
+	for (let line = 0; line < lines.length; line++) {
+		const match = DECLARATION_START_RE.exec(lines[line]!);
+		if (match !== null) starts.push({ name: match[1]!, line });
+	}
+
+	const blocks = new Map<string, string>();
+	for (let index = 0; index < starts.length; index++) {
+		const current = starts[index]!;
+		const nextLine = starts[index + 1]?.line ?? lines.length;
+		blocks.set(current.name, lines.slice(current.line, nextLine).join("\n").trim());
+	}
+	return blocks;
+}
+
+function preservePlatformNeutralDeclarations(generated: string, existing: string): string {
+	const generatedBlocks = declarationBlocks(generated);
+	const existingBlocks = declarationBlocks(existing);
+	// Preserve each platform-neutral entry's full referenced-type closure, not only its root signature.
+	const preservedNames = new Set(
+		Object.keys(PLATFORM_NEUTRAL_BINDING_NAMES).filter(
+			name => existingBlocks.has(name) && !generatedBlocks.has(name),
+		),
+	);
+	const pending = [...preservedNames];
+	while (pending.length > 0) {
+		const block = existingBlocks.get(pending.pop()!)!;
+		const source = block.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+		for (const match of source.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+			const name = match[0]!;
+			if (generatedBlocks.has(name) || preservedNames.has(name) || !existingBlocks.has(name)) continue;
+			preservedNames.add(name);
+			pending.push(name);
+		}
+	}
+	const preserved = [...existingBlocks.entries()]
+		.filter(([name]) => preservedNames.has(name))
+		.map(([, block]) => block);
+	if (preserved.length === 0) return generated;
+	return `${generated.trimEnd()}\n\n${preserved.join("\n\n")}\n`;
+}
+
+const localAddon = resolveLocalHostAddon({ platform: process.platform, arch: process.arch });
+
+// Pin Rust target-cpu so x64 addons get a reproducible x86-64-v2 ISA floor
+// (hot paths dispatch on runtime CPU features for AVX2 and up) instead of
+// inheriting the host CPU when RUSTFLAGS is unset; generic tuning keeps the
+// dispatched AVX2 loads whole (see _X64_RUSTC_FLAGS in
+// crates/natives/BUILD.bazel). Non-x64 builds keep
 // the target's default CPU features: `-C target-cpu=native` would bake the build
 // host's CPU features into the addon and trips ring 0.17's aarch64-apple
 // const assertion (CAPS_STATIC == MIN_STATIC_FEATURES). Shipping Windows addons
@@ -82,10 +132,8 @@ if (!Bun.env.RUSTFLAGS) {
 	if (process.platform === "win32") {
 		rustFlags.push("-C", "target-feature=+crt-static");
 	}
-	if (effectiveVariant === "modern") {
-		rustFlags.push("-C", "target-cpu=x86-64-v3");
-	} else if (effectiveVariant === "baseline") {
-		rustFlags.push("-C", "target-cpu=x86-64-v2");
+	if (process.arch === "x64") {
+		rustFlags.push("-C", "target-cpu=x86-64-v2", "-Z", "tune-cpu=generic");
 	}
 	if (rustFlags.length > 0) {
 		Bun.env.RUSTFLAGS = rustFlags.join(" ");
@@ -171,7 +219,11 @@ async function installGeneratedBindings(outputDir: string): Promise<void> {
 	const sourcePath = path.join(outputDir, "index.d.ts");
 	const destPath = path.join(nativeDir, "index.d.ts");
 	try {
-		await fs.copyFile(sourcePath, destPath);
+		const generated = await fs.readFile(sourcePath, "utf8");
+		const existing = await fs
+			.readFile(destPath, "utf8")
+			.catch(err => ((err as NodeJS.ErrnoException).code === "ENOENT" ? "" : Promise.reject(err)));
+		await fs.writeFile(destPath, preservePlatformNeutralDeclarations(generated, existing));
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		throw new Error(`Failed to install generated index.d.ts: ${message}`);
@@ -181,14 +233,12 @@ async function installGeneratedBindings(outputDir: string): Promise<void> {
 const canonicalAddonFilename = localAddon.filename;
 const canonicalAddonPath = path.join(nativeDir, canonicalAddonFilename);
 
-console.log(`Building pi-natives bindings for ${process.platform}-${process.arch}${variantSuffix} (local)…`);
+console.log(`Building omp-natives bindings for ${process.platform}-${process.arch} (local)…`);
 
 await fs.mkdir(nativeDir, { recursive: true });
 await cleanupStaleTemps(nativeDir);
 await fs.mkdir(path.join(nativeDir, ".build"), { recursive: true });
-const buildOutputDir = await fs.mkdtemp(
-	path.join(nativeDir, ".build", `${process.platform}-${process.arch}-${effectiveVariant ?? "default"}-local-`),
-);
+const buildOutputDir = await fs.mkdtemp(path.join(nativeDir, ".build", `${process.platform}-${process.arch}-local-`));
 
 // Resolve the CLI's JS entry from the package manifest rather than the
 // `node_modules/.bin` shim: `bunx @napi-rs/cli` can pick up the wrong bin on
@@ -232,13 +282,6 @@ const napiArgs = [
 	"--profile",
 	cargoProfile,
 ];
-
-// Local-only opt-in: pass extra cargo features through to napi build, e.g.
-// OMP_NATIVE_FEATURES=wayland-pipewire bun --cwd=packages/natives run build
-const extraFeatures = Bun.env.OMP_NATIVE_FEATURES?.trim();
-if (extraFeatures) {
-	napiArgs.push("--features", extraFeatures);
-}
 
 // napi-rs / cargo route much failure detail to stdout (e.g. `cargo metadata`
 // errors), so a stderr-only error collapses real failures to a bare message.

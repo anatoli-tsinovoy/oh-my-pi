@@ -9,7 +9,19 @@ import { type ModelKind, servedKinds } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, once } from "@oh-my-pi/pi-utils";
 import { ConfigFile } from "./config-file";
 import type { ModelsConfig, ProviderAuthMode, ProviderDiscovery } from "./models-config-schema";
-import { getModelsConfigSchema, getModelsConfigSchemaBundle } from "./models-config-schema-bundle";
+import {
+	getModelsConfigSchema,
+	getModelsConfigSchemaBundle,
+	reasoningDisableModes,
+	supportedInputModalities,
+} from "./models-config-schema-bundle";
+import { closestValue } from "./closest-value";
+import {
+	closestEndpointType,
+	impliedEndpointType,
+	PROVIDER_ENDPOINT_TYPES,
+	resolveProviderApi,
+} from "./provider-endpoint-type";
 
 export type ProviderValidationMode = "models-config" | "runtime-register";
 
@@ -27,6 +39,7 @@ export interface ProviderValidationConfig {
 	headers?: Record<string, string>;
 	apiKey?: string;
 	api?: Api;
+	type?: string;
 	auth?: ProviderAuthMode;
 	oauthConfigured?: boolean;
 	discovery?: ProviderDiscovery;
@@ -41,13 +54,143 @@ export interface ProviderValidationConfig {
 
 const KIND_LIST = new Intl.ListFormat("en", { type: "disjunction" });
 
+/**
+ * Drop the input modalities the catalog cannot honour and report each one.
+ * A modality the catalog does not know (a `video` entry written against a
+ * future-capable model) must not take the whole file down: the file loads
+ * without it and the operator learns what was ignored. Non-string entries are
+ * left alone so the schema still rejects a genuinely malformed list. The
+ * accepted set is the catalog axis, the same list the schema enumerates.
+ */
+function normalizeModelInputModalities(
+	model: Record<string, unknown>,
+	owner: string,
+	supportedModalities: ReadonlySet<string>,
+	allowedLabel: string,
+	report: (message: string) => void,
+): void {
+	const input = model.input;
+	if (!Array.isArray(input)) return;
+	const supported = input.filter(entry => typeof entry !== "string" || supportedModalities.has(entry)) as unknown[];
+	if (supported.length === input.length) return;
+	for (const entry of input) {
+		if (typeof entry !== "string" || supportedModalities.has(entry)) continue;
+		report(`${owner}: input modality "${entry}" is not supported yet (allowed: ${allowedLabel}) — ignoring`);
+	}
+	// An empty list would leave the model with no input modality at all: drop
+	// the key so the catalog's own default applies.
+	if (supported.length > 0) model.input = supported;
+	else delete model.input;
+}
+
+/**
+ * Replace a string-valued key outside its vocabulary with its closest value,
+ * or drop it when nothing is close, and report either. Older or hand-written
+ * files may carry a spelling the current release does not know (`type` and
+ * `reasoningDisableMode` were unchecked before); this keeps the file loading
+ * and its intent intact. Non-string values stay for the schema to reject.
+ */
+function coerceToVocabulary(
+	record: Record<string, unknown>,
+	key: string,
+	owner: string,
+	allowed: readonly string[],
+	closest: (value: string) => string | undefined,
+	report: (message: string) => void,
+): void {
+	const value = record[key];
+	if (typeof value !== "string" || allowed.includes(value)) return;
+	const mapped = closest(value);
+	if (mapped !== undefined) {
+		report(`${owner}: ${key} "${value}" is not a known value — using "${mapped}"`);
+		record[key] = mapped;
+		return;
+	}
+	report(`${owner}: ${key} "${value}" is not supported (allowed: ${allowed.join(", ")}) — ignoring`);
+	delete record[key];
+}
+
+/** Apply {@link coerceToVocabulary} to `reasoningDisableMode` in a compat block and its `whenThinking` override. */
+function normalizeCompat(compat: unknown, owner: string, report: (message: string) => void): void {
+	if (!isRecord(compat)) return;
+	const modes = reasoningDisableModes();
+	const closestMode = (value: string) => closestValue(value, modes);
+	coerceToVocabulary(compat, "reasoningDisableMode", `${owner} compat`, modes, closestMode, report);
+	if (isRecord(compat.whenThinking)) {
+		const owned = `${owner} compat.whenThinking`;
+		coerceToVocabulary(compat.whenThinking, "reasoningDisableMode", owned, modes, closestMode, report);
+	}
+}
+
+/**
+ * Normalize a parsed models.yml before schema validation: values the catalog
+ * cannot express (input modalities, issue #16342) are dropped, and unknown
+ * endpoint types and reasoning disable modes map to their closest value, each
+ * with a warning instead of failing the file.
+ */
+export function normalizeModelsConfig(value: unknown, report: (message: string) => void): unknown {
+	if (!isRecord(value)) return value;
+	const providers = value.providers;
+	if (!isRecord(providers)) return value;
+	const modalities = supportedInputModalities();
+	const supportedModalities = new Set(modalities);
+	const allowedLabel = modalities.join(", ");
+	for (const providerName in providers) {
+		const providerConfig = providers[providerName];
+		if (!isRecord(providerConfig)) continue;
+		const providerOwner = `provider "${providerName}"`;
+		coerceToVocabulary(providerConfig, "type", providerOwner, PROVIDER_ENDPOINT_TYPES, closestEndpointType, report);
+		normalizeCompat(providerConfig.compat, providerOwner, report);
+		const models = providerConfig.models;
+		if (Array.isArray(models)) {
+			for (const model of models) {
+				if (!isRecord(model)) continue;
+				const id = typeof model.id === "string" ? model.id : "<unnamed>";
+				normalizeModelInputModalities(
+					model,
+					`provider "${providerName}", model "${id}"`,
+					supportedModalities,
+					allowedLabel,
+					report,
+				);
+				normalizeCompat(model.compat, `provider "${providerName}", model "${id}"`, report);
+			}
+		}
+		const overrides = providerConfig.modelOverrides;
+		if (isRecord(overrides)) {
+			for (const modelId in overrides) {
+				const override = overrides[modelId];
+				if (!isRecord(override)) continue;
+				normalizeModelInputModalities(
+					override,
+					`provider "${providerName}", model override "${modelId}"`,
+					supportedModalities,
+					allowedLabel,
+					report,
+				);
+				normalizeCompat(override.compat, `provider "${providerName}", model override "${modelId}"`, report);
+			}
+		}
+	}
+	return value;
+}
+
 export function validateProviderConfiguration(
 	providerName: string,
 	config: ProviderValidationConfig,
 	mode: ProviderValidationMode,
 ): void {
-	const hasProviderApi = !!config.api;
+	const providerApi = resolveProviderApi(config);
 	const models = config.models;
+
+	if (config.type !== undefined && config.discovery) {
+		const implied = impliedEndpointType(config.discovery.type);
+		if (implied !== undefined && implied !== config.type) {
+			throw new Error(
+				`Provider ${providerName}: "type: ${config.type}" conflicts with "discovery.type: ${config.discovery.type}", which implies type "${implied}". Remove "type" or set it to "${implied}".`,
+			);
+		}
+	}
 
 	if (models.length === 0) {
 		if (mode === "models-config") {
@@ -87,8 +230,10 @@ export function validateProviderConfiguration(
 		}
 	}
 
-	if (mode === "models-config" && config.discovery && !config.api && config.discovery.type !== "proxy") {
-		throw new Error(`Provider ${providerName}: "api" is required when discovery is enabled at provider level.`);
+	if (mode === "models-config" && config.discovery && !providerApi && config.discovery.type !== "proxy") {
+		throw new Error(
+			`Provider ${providerName}: "api" or "type" is required when discovery is enabled at provider level.`,
+		);
 	}
 
 	// Runners dispatch on `api`, so an explicit `kind` must be one its api serves. An
@@ -101,7 +246,7 @@ export function validateProviderConfiguration(
 		);
 	};
 	for (const modelDef of models) {
-		if (!hasProviderApi && !modelDef.api) {
+		if (!providerApi && !modelDef.api) {
 			throw new Error(
 				mode === "runtime-register"
 					? `Provider ${providerName}, model ${modelDef.id}: no "api" specified.`
@@ -111,7 +256,7 @@ export function validateProviderConfiguration(
 		if (!modelDef.id) {
 			throw new Error(`Provider ${providerName}: model missing "id"`);
 		}
-		const api = modelDef.api ?? config.api;
+		const api = modelDef.api ?? providerApi;
 		if (modelDef.kind !== undefined && api !== undefined) checkKind(`model ${modelDef.id}`, modelDef.kind, api);
 		if (mode === "models-config") {
 			if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0) {
@@ -128,7 +273,7 @@ export function validateProviderConfiguration(
 	for (const [modelId, override] of Object.entries(config.modelOverrides ?? {})) {
 		if (override.kind === undefined) continue;
 		const declared = models.find(model => model.id === modelId);
-		const api = override.api ?? (declared ? (declared.api ?? config.api) : undefined);
+		const api = override.api ?? (declared ? (declared.api ?? providerApi) : undefined);
 		if (api !== undefined) checkKind(`modelOverrides.${modelId}`, override.kind, api);
 	}
 }
@@ -197,28 +342,31 @@ export function getUnknownCompatKeys(config: ModelsConfig): string[] {
 export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", {
 	kind: "deferred",
 	resolve: getModelsConfigSchema,
-}).withValidation("models", config => {
-	const providers = config.providers ?? {};
-	for (const providerName in providers) {
-		const providerConfig = providers[providerName];
-		validateProviderConfiguration(
-			providerName,
-			{
-				baseUrl: providerConfig.baseUrl,
-				headers: providerConfig.headers,
-				apiKey: providerConfig.apiKey,
-				api: providerConfig.api as Api | undefined,
-				auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
-				discovery: providerConfig.discovery as ProviderDiscovery | undefined,
-				compat: providerConfig.compat,
-				remoteCompaction: providerConfig.remoteCompaction,
-				disableStrictTools: providerConfig.disableStrictTools,
-				guardrailIdentifier: providerConfig.guardrailIdentifier,
-				requestMetadata: providerConfig.requestMetadata,
-				modelOverrides: providerConfig.modelOverrides,
-				models: (providerConfig.models ?? []) as ProviderValidationModel[],
-			},
-			"models-config",
-		);
-	}
-});
+})
+	.withNormalization("models", normalizeModelsConfig)
+	.withValidation("models", config => {
+		const providers = config.providers ?? {};
+		for (const providerName in providers) {
+			const providerConfig = providers[providerName];
+			validateProviderConfiguration(
+				providerName,
+				{
+					baseUrl: providerConfig.baseUrl,
+					headers: providerConfig.headers,
+					apiKey: providerConfig.apiKey,
+					api: providerConfig.api as Api | undefined,
+					type: providerConfig.type,
+					auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
+					discovery: providerConfig.discovery as ProviderDiscovery | undefined,
+					compat: providerConfig.compat,
+					remoteCompaction: providerConfig.remoteCompaction,
+					disableStrictTools: providerConfig.disableStrictTools,
+					guardrailIdentifier: providerConfig.guardrailIdentifier,
+					requestMetadata: providerConfig.requestMetadata,
+					modelOverrides: providerConfig.modelOverrides,
+					models: (providerConfig.models ?? []) as ProviderValidationModel[],
+				},
+				"models-config",
+			);
+		}
+	});
