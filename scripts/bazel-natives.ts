@@ -1,17 +1,17 @@
 #!/usr/bin/env bun
 /**
- * Canonical Bazel driver for the shipping pi_natives addons.
+ * Canonical Bazel driver for shipping pi_natives addons and the explicit Android ARM64 target.
  *
  * Usage: bun scripts/bazel-natives.ts <target>... [--dest <dir>] [--source <dir>] [-- <extra bazel args>]
  *
- * Targets are the //:natives-* names from BUILD.bazel (e.g. linux-x64-baseline,
- * darwin-arm64) plus three pseudo-targets:
- *   - host        the single addon matching this machine (x64 hosts pick
- *                 modern vs baseline via AVX2 detection; a musl Bun gets the
- *                 musl addon)
+ * Targets are the `//:natives-*` names from `BUILD.bazel` (e.g. `linux-x64`,
+ * `darwin-arm64`, or the explicit `android-arm64` cross-target) plus three pseudo-targets:
+ *   - host        the single addon matching this machine (x64 hosts get the
+ *                 x86-64-v2 baseline addon; a musl Bun gets the musl addon)
  *   - all         every shipped addon (linux hosts cross-build all of them)
  *   - darwin-all  both darwin addons
  *
+ * The Android target is explicit-only and is deliberately absent from `all`.
  * One `bazel build` covers all requested targets; outputs are located via
  * `bazel cquery --output=files` (falling back to the bazel-bin path convention)
  * and copied dereferenced into --dest (default packages/natives/native).
@@ -24,7 +24,7 @@
  * for plain host iteration. Bazel is opt-in for host via
  * `OMP_NATIVE_BUILD_BACKEND=bazel` or by passing extra bazel args after `--`;
  * explicit //:natives-* targets and aggregates always build through bazel.
- * Release CI builds every addon through that path on Linux.
+ * Release CI builds every shipping addon through that path on Linux.
  *
  * Windows hosts: the msvc cc toolchain in bazel/toolchains/msvc only supports
  * linux/mac exec hosts (its clang-cl+xwin wrappers replace the MSVC a Windows
@@ -44,21 +44,21 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { detectHostAvx2Support, detectHostMusl, resolveLocalHostAddon } from "./host-detect";
+import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 
 const repoRoot = path.join(import.meta.dir, "..");
 
 /** //:natives-<name> → canonical addon filename (mirrors _ADDONS in BUILD.bazel). */
 export const ADDON_OUTPUTS: Record<string, string> = {
-	"linux-x64-baseline": "pi_natives.linux-x64-baseline.node",
-	"linux-x64-modern": "pi_natives.linux-x64-modern.node",
+	"linux-x64": "pi_natives.linux-x64.node",
 	"linux-arm64": "pi_natives.linux-arm64.node",
-	"linux-musl-x64-baseline": "pi_natives.linux-x64-baseline.node",
+	"android-arm64": "pi_natives.android-arm64.node",
+	"linux-musl-x64": "pi_natives.linux-x64.node",
 	"linux-musl-arm64": "pi_natives.linux-arm64.node",
-	"darwin-x64-baseline": "pi_natives.darwin-x64-baseline.node",
+	"darwin-x64": "pi_natives.darwin-x64.node",
 	"darwin-arm64": "pi_natives.darwin-arm64.node",
-	"win32-x64-baseline": "pi_natives.win32-x64-baseline.node",
+	"win32-x64": "pi_natives.win32-x64.node",
 	"win32-arm64": "pi_natives.win32-arm64.node",
 };
 
@@ -66,45 +66,41 @@ export const ADDON_OUTPUTS: Record<string, string> = {
 export const AGGREGATE_TARGETS: Record<string, string[]> = {
 	all: [
 		"darwin-arm64",
-		"darwin-x64-baseline",
+		"darwin-x64",
 		"linux-arm64",
 		"linux-musl-arm64",
-		"linux-musl-x64-baseline",
-		"linux-x64-baseline",
-		"linux-x64-modern",
+		"linux-musl-x64",
+		"linux-x64",
 		"win32-arm64",
-		"win32-x64-baseline",
+		"win32-x64",
 	],
-	"darwin-all": ["darwin-arm64", "darwin-x64-baseline"],
+	"darwin-all": ["darwin-arm64", "darwin-x64"],
 };
 
 export interface HostInfo {
 	platform: string;
 	arch: string;
-	avx2: boolean;
 	/** The running Bun links musl, so only musl addons load in it. */
 	musl: boolean;
 }
 
 /**
- * The single addon target this host can load: modern iff x64 + AVX2, musl iff
- * the running Bun is musl. There is no modern musl addon; the runtime loader
- * falls back from modern to baseline.
+ * The single addon target this host can load: x64 hosts get the baseline
+ * (x86-64-v2) addon, musl iff the running Bun is musl. Termux resolves to the
+ * Android ARM64 addon.
  */
 export function hostTargetName(host: HostInfo): string {
+	if (host.platform === "android" && host.arch === "arm64") return "android-arm64";
 	if (host.platform === "darwin") {
 		if (host.arch === "arm64") return "darwin-arm64";
-		if (host.arch === "x64") return "darwin-x64-baseline";
+		if (host.arch === "x64") return "darwin-x64";
 	}
 	if (host.platform === "linux") {
 		if (host.arch === "arm64") return host.musl ? "linux-musl-arm64" : "linux-arm64";
-		if (host.arch === "x64") {
-			if (host.musl) return "linux-musl-x64-baseline";
-			return host.avx2 ? "linux-x64-modern" : "linux-x64-baseline";
-		}
+		if (host.arch === "x64") return host.musl ? "linux-musl-x64" : "linux-x64";
 	}
 	if (host.platform === "win32") {
-		if (host.arch === "x64") return "win32-x64-baseline";
+		if (host.arch === "x64") return "win32-x64";
 		if (host.arch === "arm64") return "win32-arm64";
 	}
 	throw new Error(`No pi_natives addon target for host ${host.platform}-${host.arch}`);
@@ -139,6 +135,13 @@ export function resolveTargetMembers(names: string[], host: HostInfo): string[] 
 }
 
 /**
+ * Add the local Android NDK toolchain only when resolved members include Android.
+ */
+export function targetToolchainArgs(names: string[], host: HostInfo): string[] {
+	return resolveTargetMembers(names, host).includes("android-arm64") ? ["--extra_toolchains=@androidndk//:all"] : [];
+}
+
+/**
  * Workspace-relative output paths by bazel-bin convention:
  * bazel-bin/natives-<t>/<canonical>.node. Fallback when cquery is unavailable.
  */
@@ -156,6 +159,8 @@ export function conventionOutputPaths(names: string[], host: HostInfo): string[]
  * that artifact on a glibc runner. Only the host's own target, which matches
  * the running Bun's libc, is probed, and one invocation can never hold both
  * spellings of a basename because the install loop refuses duplicates.
+ * Android uses a distinct target/triple from Linux even on ARM64, so a Linux
+ * builder never probes `android-arm64`.
  */
 export function hostProbeFilename(names: string[], host: HostInfo): string | null {
 	let hostTarget: string;
@@ -345,6 +350,123 @@ export async function verifyHostAddonLoads(
 	throw new Error(`${header}:\n${stderr.trim()}\n${ADDON_LOAD_FAILURE_EXPLANATION}`);
 }
 
+/**
+ * Every library a glibc addon may need: those the glibc 2.17 floor keeps out of
+ * `libc.so.6`, minus the libm and libutil functions
+ * crates/natives/src/bundled_libc.rs links in.
+ */
+export const GLIBC_ADDON_NEEDED: ReadonlySet<string> = new Set([
+	"libc.so.6",
+	"libpthread.so.0",
+	"libdl.so.2",
+	"ld-linux-x86-64.so.2",
+	"ld-linux-aarch64.so.1",
+]);
+
+/** The one symbol a Linux addon exports (`:exports_map` in crates/natives/BUILD.bazel). */
+const LINUX_ADDON_EXPORT = "napi_register_module_v1";
+
+const SHT_DYNAMIC = 6;
+const SHT_DYNSYM = 11;
+const DT_NULL = 0n;
+const DT_NEEDED = 1n;
+const STB_LOCAL = 0;
+const STV_DEFAULT = 0;
+const STV_PROTECTED = 3;
+
+/** What an ELF image takes from and offers to the dynamic loader. */
+export interface ElfDynamic {
+	/** `DT_NEEDED` libraries. */
+	needed: string[];
+	/** Defined symbols other images can bind to. */
+	exports: string[];
+}
+
+/** Read {@link ElfDynamic} from an ELF64 little-endian image; null for any other file. */
+export async function elfDynamic(file: string): Promise<ElfDynamic | null> {
+	const handle = await fs.open(file, "r");
+	try {
+		const read = async (offset: number, length: number): Promise<Buffer> => {
+			const bytes = Buffer.alloc(length);
+			await handle.read(bytes, 0, length, offset);
+			return bytes;
+		};
+		const header = await read(0, 64);
+		if (header.toString("latin1", 0, 4) !== "\x7fELF" || header[4] !== 2 || header[5] !== 1) return null;
+		const shentsize = header.readUInt16LE(58);
+		const shnum = header.readUInt16LE(60);
+		const sections = await read(Number(header.readBigUInt64LE(40)), shentsize * shnum);
+		const section = (index: number) => {
+			const at = index * shentsize;
+			return {
+				type: sections.readUInt32LE(at + 4),
+				offset: Number(sections.readBigUInt64LE(at + 24)),
+				size: Number(sections.readBigUInt64LE(at + 32)),
+				link: sections.readUInt32LE(at + 40),
+			};
+		};
+		const image: ElfDynamic = { needed: [], exports: [] };
+		for (let index = 0; index < shnum; index++) {
+			const table = section(index);
+			if (table.type !== SHT_DYNAMIC && table.type !== SHT_DYNSYM) continue;
+			const strings = section(table.link);
+			const [entries, names] = await Promise.all([
+				read(table.offset, table.size),
+				read(strings.offset, strings.size),
+			]);
+			const name = (start: number) => names.toString("latin1", start, names.indexOf(0, start));
+			if (table.type === SHT_DYNAMIC) {
+				for (let at = 0; at + 16 <= entries.length; at += 16) {
+					const tag = entries.readBigUInt64LE(at);
+					if (tag === DT_NULL) break;
+					if (tag === DT_NEEDED) image.needed.push(name(Number(entries.readBigUInt64LE(at + 8))));
+				}
+				continue;
+			}
+			// Elf64_Sym entries after the null one: st_name, st_info, st_other, st_shndx, …
+			for (let at = 24; at + 24 <= entries.length; at += 24) {
+				const visibility = entries.readUInt8(at + 5) & 3;
+				if (
+					entries.readUInt16LE(at + 6) !== 0 &&
+					entries.readUInt8(at + 4) >> 4 !== STB_LOCAL &&
+					(visibility === STV_DEFAULT || visibility === STV_PROTECTED)
+				) {
+					image.exports.push(name(entries.readUInt32LE(at)));
+				}
+			}
+		}
+		return image;
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Reject a Linux addon that exports anything beside its N-API entry point, or
+ * a glibc one that needs a library outside {@link GLIBC_ADDON_NEEDED}. Darwin
+ * and Windows images pass untouched.
+ */
+export async function verifyLinuxAddon(file: string): Promise<void> {
+	const image = await elfDynamic(file);
+	if (!image) return;
+	const problems: string[] = [];
+	const exports = image.exports.filter(symbol => symbol !== LINUX_ADDON_EXPORT);
+	if (exports.length > 0) {
+		problems.push(
+			`exports ${exports.length} symbols beside ${LINUX_ADDON_EXPORT} (${exports.slice(0, 3).join(", ")}, …): ` +
+				"the link did not apply :exports_map from crates/natives/BUILD.bazel",
+		);
+	}
+	const needed = image.needed.filter(library => !GLIBC_ADDON_NEEDED.has(library));
+	if (image.needed.includes("libc.so.6") && needed.length > 0) {
+		problems.push(
+			`needs ${needed.join(", ")}: define the functions it imports from there in ` +
+				"crates/natives/src/bundled_libc.rs (`llvm-readelf --dyn-syms` lists them)",
+		);
+	}
+	if (problems.length > 0) throw new Error(`built addon ${path.basename(file)} ${problems.join("; ")}`);
+}
+
 /** Build and install the host addon through the local Cargo/N-API path. */
 async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<void> {
 	const script = path.join(repoRoot, "packages/natives/scripts/build-bindings.ts");
@@ -372,7 +494,6 @@ async function main(): Promise<void> {
 	const host: HostInfo = {
 		platform: process.platform,
 		arch: process.arch,
-		avx2: detectHostAvx2Support(),
 		musl: detectHostMusl(),
 	};
 	const destDir = options.dest ? path.resolve(options.dest) : path.join(repoRoot, "packages/natives/native");
@@ -430,8 +551,9 @@ async function main(): Promise<void> {
 		// endpoint composition stays in .github/actions/bazel-cache.
 		const rcPath = Bun.env.OMP_BAZEL_RC?.trim();
 		const startupArgs = rcPath ? [`--bazelrc=${rcPath}`] : [];
+		const toolchainArgs = targetToolchainArgs(options.targets, host);
 
-		const buildArgs = [...startupArgs, "build", ...options.bazelArgs, "--", ...labels];
+		const buildArgs = [...startupArgs, "build", ...options.bazelArgs, ...toolchainArgs, "--", ...labels];
 		console.log(`$ ${path.basename(bazel)} ${buildArgs.join(" ")}`);
 		const build = await runBazel(bazel, buildArgs, "inherit");
 		if (build.exitCode !== 0) {
@@ -444,7 +566,7 @@ async function main(): Promise<void> {
 		// into a single union rather than positional args.
 		const cquery = await runBazel(
 			bazel,
-			[...startupArgs, "cquery", ...options.bazelArgs, "--output=files", labels.join(" + ")],
+			[...startupArgs, "cquery", ...options.bazelArgs, ...toolchainArgs, "--output=files", labels.join(" + ")],
 			"pipe",
 		);
 		if (cquery.exitCode === 0) {
@@ -486,6 +608,9 @@ async function main(): Promise<void> {
 				? `installed ${path.basename(output)} (stamped ${version}) → ${destPath}`
 				: `installed ${path.basename(output)} (prebuilt without a version stamp slot; left unstamped) → ${destPath}`,
 		);
+		if (!options.source && path.basename(output).startsWith("pi_natives.linux-")) {
+			await verifyLinuxAddon(destPath);
+		}
 		if (probeFilename && path.basename(output) === probeFilename) {
 			await verifyHostAddonLoads(destPath, undefined, stamped ? version : undefined);
 		}
