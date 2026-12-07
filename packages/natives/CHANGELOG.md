@@ -5,6 +5,7 @@
 ### Added
 
 - Added an experimental Android ARM64 native-addon cross-target for standalone Termux builds.
+- Added microphone capture and audio playback through PulseAudio on Termux.
 
 ### Fixed
 
