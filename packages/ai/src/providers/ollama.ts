@@ -7,14 +7,14 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
+	ThinkingContent,
 	Tool,
 	ToolChoice,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
@@ -27,6 +27,8 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
+import { StreamingReasoning } from "../utils/streaming-reasoning";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -35,6 +37,7 @@ import {
 } from "../utils/stream-markup-healing";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -68,6 +71,7 @@ type OllamaMessage = {
 };
 
 type OllamaChatChunk = {
+	error?: string;
 	message?: {
 		role?: string;
 		content?: string;
@@ -176,7 +180,7 @@ function selectToolsForToolChoice(tools: Tool[] | undefined, toolChoice: ToolCho
 }
 
 function toPlainContent(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 ): {
 	content: string;
@@ -244,6 +248,17 @@ function convertMessage(
 	};
 }
 
+/** Whether Ollama chat removes assistant thinking from replayed history. */
+export function ollamaChatDropsOwnThinking(
+	model: { api?: string; compat?: Model["compat"] } | null | undefined,
+): boolean {
+	if (model?.api !== "ollama-chat") return false;
+	const compat = model.compat;
+	// Cached model rows without compat predate this guard; strip for safe replay.
+	if (!compat || !("stripThinkingHistory" in compat)) return true;
+	return compat.stripThinkingHistory ?? true;
+}
+
 function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaMessage[] {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	const systemMessages: Message[] = systemPrompts.map(systemPrompt => ({
@@ -252,7 +267,7 @@ function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaM
 		timestamp: Date.now(),
 	}));
 	const messages: Message[] = [...systemMessages, ...context.messages];
-	const isCloud = model.provider === "ollama-cloud";
+	const stripThinkingHistory = ollamaChatDropsOwnThinking(model);
 	const supportsImages = model.input.includes("image");
 	const converted = transformMessages(messages, model).map((msg, index) => {
 		// Real `systemPrompt` entries (always emitted first) stay on Ollama's
@@ -266,10 +281,9 @@ function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaM
 		const developerRole =
 			msg.role === "developer" && (index < systemPrompts.length || msg.attribution !== "user") ? "system" : "user";
 		const converted = convertMessage(msg, supportsImages, developerRole);
-		// Ollama cloud rejects requests when assistant history messages contain the `thinking`
-		// field — it's valid in model responses but not accepted as a history input. Strip it
-		// to prevent HTTP 400 errors. Local Ollama instances are unaffected.
-		if (isCloud && converted.role === "assistant" && converted.thinking) {
+		// Some Ollama Cloud models historically rejected thinking in history (#1000).
+		// Preserve reasoning for the verified model without weakening that guard everywhere.
+		if (stripThinkingHistory && converted.role === "assistant" && converted.thinking) {
 			const { thinking: _t, ...rest } = converted;
 			return rest;
 		}
@@ -311,7 +325,7 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 	const toolChoice = mapToolChoice(options?.toolChoice);
 	const selectedTools = selectToolsForToolChoice(context.tools, options?.toolChoice);
 	const tools = convertTools(selectedTools);
-	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number } = {};
+	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number; top_k?: number } = {};
 	let hasRuntimeOptions = false;
 	if (options?.maxTokens !== undefined && !model.omitMaxOutputTokens) {
 		// Ollama Cloud rejects `num_predict` above 65536 with HTTP 400 uniformly
@@ -323,13 +337,19 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 			model.provider === "ollama-cloud" ? Math.min(options.maxTokens, 65_536) : options.maxTokens;
 		hasRuntimeOptions = true;
 	}
-	if (options?.temperature !== undefined) {
-		runtimeOptions.temperature = options.temperature;
-		hasRuntimeOptions = true;
-	}
-	if (options?.topP !== undefined) {
-		runtimeOptions.top_p = options.topP;
-		hasRuntimeOptions = true;
+	if (model.compat.supportsSamplingParams !== false) {
+		if (options?.temperature !== undefined) {
+			runtimeOptions.temperature = options.temperature;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topP !== undefined) {
+			runtimeOptions.top_p = options.topP;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topK !== undefined) {
+			runtimeOptions.top_k = options.topK;
+			hasRuntimeOptions = true;
+		}
 	}
 	return {
 		model: model.id,
@@ -463,13 +483,9 @@ const streamOllamaOnce = (
 		const activeToolIndices = new Set<number>();
 		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
 		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
+			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
 			: undefined;
 		let healedToolCallEmitted = false;
-		// Once the provider streams native reasoning (`message.thinking`), drop any
-		// thinking the text-channel healer also recovers so a model that emits both
-		// does not double-count its reasoning.
-		let suppressHealedThinking = false;
 		const endActiveTextBlock = (): void => {
 			if (activeTextIndex === undefined) return;
 			endTextBlock(stream, output, activeTextIndex);
@@ -482,6 +498,7 @@ const streamOllamaOnce = (
 		};
 		const appendVisibleText = (text: string): void => {
 			if (text.length === 0) return;
+			thinkingStream.boundary(text);
 			endActiveThinkingBlock();
 			if (activeTextIndex === undefined) {
 				output.content.push({ type: "text", text: "" });
@@ -500,27 +517,22 @@ const streamOllamaOnce = (
 			}
 			if (!firstTokenTime) firstTokenTime = performance.now();
 		};
-		const appendVisibleThinking = (thinking: string): void => {
-			if (thinking.length === 0) return;
+		const thinkingStream = new StreamingReasoning((thinking, previous) => {
 			endActiveTextBlock();
+			if (!previous) endActiveThinkingBlock();
+			const block: ThinkingContent = previous ?? { type: "thinking", thinking: "" };
 			if (activeThinkingIndex === undefined) {
-				output.content.push({ type: "thinking", thinking: "" });
+				output.content.push(block);
 				activeThinkingIndex = output.content.length - 1;
 				stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
 			}
-			const block = output.content[activeThinkingIndex];
-			if (block?.type === "thinking") {
-				block.thinking += thinking;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: activeThinkingIndex,
-					delta: thinking,
-					partial: output,
-				});
-			}
+			block.thinking += thinking;
+			stream.push({ type: "thinking_delta", contentIndex: activeThinkingIndex, delta: thinking, partial: output });
 			if (!firstTokenTime) firstTokenTime = performance.now();
-		};
+			return block;
+		});
 		const emitHealedToolCall = (call: HealedToolCall): void => {
+			thinkingStream.boundary();
 			endActiveThinkingBlock();
 			endActiveTextBlock();
 			const toolCall: InternalToolCallBlock = {
@@ -547,7 +559,9 @@ const streamOllamaOnce = (
 			if (event.type === "text") {
 				appendVisibleText(event.text);
 			} else if (event.type === "thinking") {
-				if (!suppressHealedThinking) appendVisibleThinking(event.thinking);
+				thinkingStream.push("inline", event.thinking);
+			} else if (event.type === "thinkingEnd") {
+				thinkingStream.endInline();
 			} else {
 				emitHealedToolCall(event.call);
 			}
@@ -590,6 +604,7 @@ const streamOllamaOnce = (
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
+					onRetry: retry => notifyProviderRetry(options, model, retry),
 					headers: {
 						...model.headers,
 						...options.headers,
@@ -619,28 +634,14 @@ const streamOllamaOnce = (
 			}
 			stream.push({ type: "start", partial: output });
 			for await (const chunk of readJsonl<OllamaChatChunk>(response.body)) {
-				if (chunk.message?.thinking) {
-					suppressHealedThinking = true;
-					endActiveTextBlock();
-					if (activeThinkingIndex === undefined) {
-						output.content.push({ type: "thinking", thinking: "" });
-						activeThinkingIndex = output.content.length - 1;
-						stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
-					}
-					const block = output.content[activeThinkingIndex];
-					if (block?.type === "thinking") {
-						block.thinking += chunk.message.thinking;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: activeThinkingIndex,
-							delta: chunk.message.thinking,
-							partial: output,
-						});
-					}
-					if (!firstTokenTime) {
-						firstTokenTime = performance.now();
-					}
+				// Once HTTP 200 has started, Ollama reports failures as NDJSON error records.
+				if (chunk.error) {
+					throw new AIError.ProviderResponseError(`Ollama stream error: ${chunk.error}`, {
+						provider: model.provider,
+						kind: "runtime",
+					});
 				}
+				if (chunk.message?.thinking) thinkingStream.push("reasoning", chunk.message.thinking);
 				const chunkContent = chunk.message?.content;
 				const structuredCalls = chunk.message?.tool_calls?.length ? chunk.message.tool_calls : undefined;
 				if (chunkContent) {
@@ -656,6 +657,7 @@ const streamOllamaOnce = (
 					}
 				}
 				if (structuredCalls) {
+					thinkingStream.boundary();
 					endActiveThinkingBlock();
 					endActiveTextBlock();
 					for (const call of structuredCalls) {
@@ -767,16 +769,7 @@ const streamOllamaOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) {
-				output.ttft = firstTokenTime - startTime;
-			}
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 	return stream;

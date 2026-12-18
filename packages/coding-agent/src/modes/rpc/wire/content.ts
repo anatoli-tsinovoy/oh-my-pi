@@ -8,6 +8,7 @@
  * persisted messages missing newer fields still decode. The conformance test
  * pins the discriminator sets.
  */
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
@@ -23,6 +24,10 @@ export const messageDefs = {
 		thinking: "string",
 		"thinkingSignature?": "string",
 		"itemId?": "string",
+		"narration?": doc(
+			"boolean",
+			"Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.",
+		),
 	},
 	RedactedThinkingContent: { type: "'redactedThinking'", data: "string" },
 	ImageContent: doc(
@@ -35,6 +40,18 @@ export const messageDefs = {
 			"providerFile?": JSON_OBJECT,
 		},
 		"Inline image; also the shape hosts send with prompts.",
+	),
+	AudioContent: doc(
+		{
+			type: "'audio'",
+			data: doc("string", "Base64-encoded audio bytes."),
+			mimeType: "string",
+			"format?": "string",
+			"sampleRate?": "number",
+			"durationSeconds?": "number",
+			"sourcePath?": "string",
+		},
+		"Inline audio attachment carried in user or tool-result messages.",
 	),
 	ToolCall: {
 		type: "'toolCall'",
@@ -52,7 +69,7 @@ export const messageDefs = {
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
 	),
 	AnthropicServerToolContent: { type: "'anthropicServerTool'", block: JSON_OBJECT },
-	UserContent: "TextContent | ImageContent",
+	UserContent: "TextContent | ImageContent | AudioContent",
 	MessageContent: doc("string | UserContent[]", "Message content: plain text or content blocks."),
 	AssistantContent:
 		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall",
@@ -77,12 +94,20 @@ export const messageDefs = {
 		"cttl?": JSON_OBJECT,
 		"server?": JSON_OBJECT,
 		"credits?": JSON_OBJECT,
+		"aiu?": JSON_OBJECT,
+		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
+		"tokensMissing?": doc("boolean", "The provider reported no token counts: they and `cost` are unknown, not zero."),
 		cost: "UsageCost",
 	},
 
+	ParentIrc: doc(
+		{ from: doc("string", "Sending parent agent id."), body: doc("string", "Message body as the parent wrote it.") },
+		"Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
+	),
 	UserMessage: {
 		role: "'user'",
 		content: "MessageContent",
+		"parentIrc?": "ParentIrc",
 		"synthetic?": "boolean",
 		"steering?": "boolean",
 		"liveSteered?": "boolean",
@@ -130,6 +155,7 @@ export const messageDefs = {
 		"attribution?": "Attribution",
 		"prunedAt?": "number",
 		"useless?": "boolean",
+		"noop?": "boolean",
 		timestamp: "number",
 	},
 	BashExecutionMessage: {
@@ -163,6 +189,7 @@ export const messageDefs = {
 		"details?": "unknown",
 		"attribution?": "Attribution",
 		timestamp: "number",
+		"excludeFromContext?": "boolean",
 	},
 	HookMessage: {
 		role: "'hookMessage'",
@@ -260,15 +287,15 @@ export const messageDefs = {
 	),
 } satisfies WireDefs;
 
+const effort = THINKING_EFFORTS.map(level => `'${level}'`).join(" | ");
+const thinkingLevel = `'inherit' | 'off' | ${effort}`;
+
 /** Model and thinking descriptors. */
 export const modelDefs = {
-	Effort: "'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-	ThinkingLevel: doc(
-		"'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-		"Thinking selector; `inherit` defers to a higher-level selector.",
-	),
+	Effort: effort,
+	ThinkingLevel: doc(thinkingLevel, "Thinking selector; `inherit` defers to a higher-level selector."),
 	ConfiguredThinkingLevel: doc(
-		"'auto' | 'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
+		`'auto' | ${thinkingLevel}`,
 		"User-configured thinking selector, including automatic selection.",
 	),
 	ModelCost: doc(

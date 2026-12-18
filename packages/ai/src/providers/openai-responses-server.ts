@@ -10,13 +10,19 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import { logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
-import { resolvePromptCacheKey } from "../auth-gateway/http";
+import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import {
+	isOpenAIReasoningEffort,
+	isOpenAIServiceTier,
+	openAIErrorResponse,
+	resolvePromptCacheKey,
+} from "../auth-gateway/http";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
+	AssistantMessagePhase,
 	ComputerAction,
 	ComputerSafetyCheck,
 	ComputerScreenshotRef,
@@ -32,6 +38,7 @@ import { decodeDataUri } from "./openai-data-uri";
 import {
 	type OpenAIResponsesComputerCallItem,
 	type OpenAIResponsesComputerCallOutputItem,
+	type OpenAIResponsesCustomToolCallItem,
 	type OpenAIResponsesCustomToolCallOutputItem,
 	type OpenAIResponsesFunctionCallItem,
 	type OpenAIResponsesFunctionCallOutputItem,
@@ -43,7 +50,12 @@ import {
 	type OpenAIResponsesTool,
 	openaiResponsesRequestSchema,
 } from "./openai-responses-server-schema";
-import { coerceNullMessageContentInPlace, encodeTextSignatureV1, parseTextSignature } from "./openai-shared";
+import {
+	coerceNullMessageContentInPlace,
+	encodeTextSignatureV1,
+	parseAssistantMessagePhase,
+	parseTextSignature,
+} from "./openai-shared";
 
 export type { ParsedRequest };
 
@@ -64,38 +76,22 @@ function isOpenAIResponseInclude(value: unknown): value is keyof typeof OPENAI_R
 	return typeof value === "string" && value in OPENAI_RESPONSE_INCLUDES;
 }
 
-function isReasoningEffort(value: unknown): value is NonNullable<ParsedRequest["options"]["reasoning"]> {
-	return (
-		value === "minimal" ||
-		value === "low" ||
-		value === "medium" ||
-		value === "high" ||
-		value === "xhigh" ||
-		value === "max"
-	);
-}
-
-function isServiceTier(value: unknown): value is NonNullable<ParsedRequest["options"]["serviceTier"]> {
-	return value === "auto" || value === "default" || value === "flex" || value === "scale" || value === "priority";
-}
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 const UNSUPPORTED_EXPLICIT_PROMPT_CACHE_MESSAGE =
 	"openai-responses: prompt_cache_options and prompt_cache_breakpoint are unsupported by this auth-gateway route; use /v1/pi/stream with options.promptCache instead";
 
 function hasUnsupportedExplicitPromptCacheFields(body: unknown): boolean {
-	if (!isObj(body)) return false;
+	if (!isRecord(body)) return false;
 	if ("prompt_cache_options" in body || "prompt_cache_breakpoint" in body) return true;
 	if (!Array.isArray(body.input)) return false;
 
-	return body.input.some(item => {
-		if (!isObj(item)) return false;
-		if ("prompt_cache_breakpoint" in item) return true;
-		return Array.isArray(item.content) && item.content.some(part => isObj(part) && "prompt_cache_breakpoint" in part);
-	});
+	const containsMarker = (value: unknown): boolean => {
+		if (Array.isArray(value)) return value.some(containsMarker);
+		if (!isRecord(value)) return false;
+		if ("prompt_cache_breakpoint" in value) return true;
+		return containsMarker(value.content) || containsMarker(value.output);
+	};
+
+	return body.input.some(containsMarker);
 }
 
 function rejectUnsupportedExplicitPromptCacheFields(body: unknown): void {
@@ -108,11 +104,11 @@ function asString(v: unknown): string | undefined {
 	return typeof v === "string" ? v : undefined;
 }
 
-type AssistantItemPhase = "commentary" | "final_answer";
+type AssistantItemPhase = AssistantMessagePhase;
 type MessageSignature = { id: string; phase?: AssistantItemPhase };
 
 function parseAssistantItemPhase(value: unknown): AssistantItemPhase | undefined {
-	return value === "commentary" || value === "final_answer" ? value : undefined;
+	return parseAssistantMessagePhase(value);
 }
 
 function messageTextSignature(id: unknown, phase: unknown): string | undefined {
@@ -147,11 +143,6 @@ function makeFuncCallId(): string {
 function makeCustomCallId(): string {
 	return `ctc_${uuidNoDashes()}`;
 }
-
-// ─── once-only warnings ─────────────────────────────────────────────────────
-// Module-scoped so we don't spam logs once per turn.
-
-let warnedReasoningSummaryLevel = false;
 
 // ─── inbound parser helpers ─────────────────────────────────────────────────
 
@@ -307,7 +298,7 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 		legacyText = "";
 	};
 	for (const raw of output) {
-		if (!isObj(raw)) continue;
+		if (!isRecord(raw)) continue;
 		const blockType = raw.type;
 		if (blockType === "input_text") {
 			flushLegacyText();
@@ -358,14 +349,14 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 // ─── parseRequest ───────────────────────────────────────────────────────────
 
 export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
-	// Header capture is centralized in `auth-gateway/server.ts` (the
-	// allow-listed set lands on `options.headers` automatically). We also
+	// The gateway forwards allow-listed request headers itself, for the gateway
+	// token only (`applyCallerTrust` in `auth-gateway/caller-options.ts`). We
 	// consult `headers` here to populate `options.promptCacheKey` when the
 	// client signals a cache identity outside the body — see the
 	// `resolvePromptCacheKey` call further down.
 
 	rejectUnsupportedExplicitPromptCacheFields(body);
-	coerceNullMessageContentInPlace(isObj(body) ? body.input : undefined);
+	coerceNullMessageContentInPlace(isRecord(body) ? body.input : undefined);
 	const data = openaiResponsesRequestSchema(body);
 	if (data instanceof type.errors) {
 		throw new AIError.ValidationError(`openai-responses: ${data.summary}`);
@@ -472,7 +463,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 				let args: Record<string, unknown>;
 				try {
 					const parsedArgs: unknown = JSON.parse(argsRaw);
-					args = isObj(parsedArgs) ? parsedArgs : {};
+					args = isRecord(parsedArgs) ? parsedArgs : {};
 				} catch {
 					throw new AIError.ValidationError(
 						`openai-responses: function_call ${call.call_id} has invalid JSON arguments`,
@@ -483,13 +474,14 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					id: call.call_id,
 					name: call.name,
 					arguments: args,
+					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
 				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
 				continue;
 			}
 			if (effectiveType === "custom_tool_call") {
-				const call = item as { id?: string; call_id: string; name: string; input: string };
+				const call = item as OpenAIResponsesCustomToolCallItem;
 				// Custom tools carry a raw input string. We stash it in `arguments.input`
 				// matching pi-ai's openai-shared convention, and tag the call
 				// with `customWireName` so encoders re-emit it as `custom_tool_call`.
@@ -499,6 +491,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					name: call.name,
 					arguments: { input: call.input ?? "" },
 					customWireName: call.name,
+					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
 				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
@@ -564,6 +557,17 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					isError: false,
 					timestamp: now,
 				});
+				continue;
+			}
+			if (effectiveType === "additional_tools") {
+				const nativeItem = structuredCloneJSON(item) as unknown as Record<string, unknown>;
+				messages.push({
+					role: "developer",
+					content: "",
+					providerPayload: { type: "openaiResponsesHistory", items: [nativeItem], dt: true },
+					timestamp: now,
+				});
+				continue;
 			}
 			// Other item types are tolerated but not bridged.
 		}
@@ -577,35 +581,24 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	};
 
 	const options: ParsedRequest["options"] = {};
-	if (data.max_output_tokens !== undefined) options.maxOutputTokens = data.max_output_tokens;
-	if (data.temperature !== undefined) options.temperature = data.temperature;
-	if (data.top_p !== undefined) options.topP = data.top_p;
+	if (typeof data.max_output_tokens === "number") options.maxOutputTokens = data.max_output_tokens;
+	if (typeof data.temperature === "number") options.temperature = data.temperature;
+	if (typeof data.top_p === "number") options.topP = data.top_p;
 	if (data.stop !== undefined && data.stop !== null) {
 		options.stopSequences = typeof data.stop === "string" ? [data.stop] : data.stop;
 	}
 	const toolChoice = mapToolChoice(data.tool_choice as ParsedToolChoice | undefined);
 	if (toolChoice !== undefined) options.toolChoice = toolChoice;
-	if (data.reasoning?.effort && isReasoningEffort(data.reasoning.effort)) {
-		options.reasoning = data.reasoning.effort;
+	const effort = data.reasoning?.effort;
+	if (effort === "none" || effort === "off") {
+		options.forceReasoningOff = true;
+	} else if (isOpenAIReasoningEffort(effort)) {
+		options.reasoning = effort;
 	}
-	// OpenAI summary: `none` → suppress; `auto`/`concise`/`detailed` → request
-	// visible summary. pi-ai has no per-level plumbing — log once and let the
-	// provider default kick in.
-	if (data.reasoning?.summary === "none") {
-		options.hideThinkingSummary = true;
-	} else if (
-		data.reasoning?.summary === "auto" ||
-		data.reasoning?.summary === "concise" ||
-		data.reasoning?.summary === "detailed"
-	) {
-		if (!warnedReasoningSummaryLevel) {
-			warnedReasoningSummaryLevel = true;
-			logger.debug("openai-responses-server: reasoning.summary level not differentiated", {
-				level: data.reasoning.summary,
-			});
-		}
-	}
-	if (data.service_tier !== undefined && isServiceTier(data.service_tier)) {
+	const summary = data.reasoning?.summary;
+	if (summary === "none") options.hideThinkingSummary = true;
+	else if (summary != null) options.reasoningSummary = summary;
+	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}
 	if (data.presence_penalty !== undefined) options.presencePenalty = data.presence_penalty;
@@ -616,7 +609,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
 	if (data.previous_response_id !== undefined) options.previousResponseId = data.previous_response_id;
 	if (data.user !== undefined) options.user = data.user;
-	if (isObj(data.metadata)) options.metadata = data.metadata;
+	if (isRecord(data.metadata)) options.metadata = data.metadata;
 	// `store` is a stateful-storage hint that omp's gateway doesn't honour;
 	// silently accepted by the schema. No typed slot — drop.
 
@@ -641,12 +634,7 @@ function findToolNameById(messages: Message[], callId: string): string {
 
 // ─── formatError ────────────────────────────────────────────────────────────
 
-export function formatError(status: number, type: string, message: string): Response {
-	return new Response(JSON.stringify({ error: { message, type } }), {
-		status,
-		headers: { "Content-Type": "application/json" },
-	});
-}
+export const formatError = openAIErrorResponse;
 
 // ─── output item builders (shared by streaming + non-streaming encoders) ────
 
@@ -670,6 +658,7 @@ type FunctionCallOutputItem = {
 	id: string;
 	call_id: string;
 	name: string;
+	namespace?: string;
 	arguments: string;
 	status: "completed";
 };
@@ -679,6 +668,7 @@ type CustomToolCallOutputItem = {
 	id: string;
 	call_id: string;
 	name: string;
+	namespace?: string;
 	input: string;
 	status: "completed";
 };
@@ -711,13 +701,12 @@ function incompleteDetailsForStatus(status: ResponseStatus): { reason: "max_outp
 	return status === "incomplete" ? { reason: "max_output_tokens" } : null;
 }
 
-function buildReasoningItem(part: ThinkingContent): ReasoningOutputItem {
-	const baseId = part.itemId ?? makeReasoningId();
+function buildReasoningItem(part: ThinkingContent, streamedId?: string): ReasoningOutputItem {
 	if (part.thinkingSignature) {
 		try {
 			const sigParsed: unknown = JSON.parse(part.thinkingSignature);
-			if (isObj(sigParsed) && sigParsed.type === "reasoning") {
-				const id = part.itemId ?? asString(sigParsed.id) ?? makeReasoningId();
+			if (isRecord(sigParsed) && sigParsed.type === "reasoning") {
+				const id = streamedId ?? part.itemId ?? asString(sigParsed.id) ?? makeReasoningId();
 				// Preserve any extra fields (encrypted_content, …) the original carried,
 				// but normalize the summary into the canonical `{type, text}[]` shape.
 				const merged: Record<string, unknown> = { ...sigParsed, type: "reasoning", id };
@@ -733,7 +722,7 @@ function buildReasoningItem(part: ThinkingContent): ReasoningOutputItem {
 	}
 	return {
 		type: "reasoning",
-		id: baseId,
+		id: streamedId ?? part.itemId ?? makeReasoningId(),
 		summary: [{ type: "summary_text", text: part.thinking }],
 	};
 }
@@ -743,7 +732,7 @@ function reasoningItemId(part: ThinkingContent): string {
 	if (part.thinkingSignature) {
 		try {
 			const sigParsed: unknown = JSON.parse(part.thinkingSignature);
-			if (isObj(sigParsed)) {
+			if (isRecord(sigParsed)) {
 				const id = asString(sigParsed.id);
 				if (id) return id;
 			}
@@ -768,9 +757,17 @@ function wireCallId(id: string): string {
 /**
  * Walk the assistant content array and group consecutive TextContent into a
  * single message item; each ThinkingContent / ToolCall is its own item.
+ * `streamed` holds the items already sent as `output_item.done`, by output
+ * index; their IDs are kept so the completed response matches the stream.
  */
-function buildOutputItems(message: AssistantMessage): OutputItem[] {
+function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputItem[]): OutputItem[] {
 	const out: OutputItem[] = [];
+	// Positions can drift when the final message holds parts that never streamed;
+	// reusing an ID only from an item of the same type keeps IDs unique.
+	const streamedId = (type: "message" | "reasoning"): string | undefined => {
+		const item = streamed?.[out.length];
+		return item?.type === type ? item.id : undefined;
+	};
 	let pendingMessage: MessageOutputItem | null = null;
 	let pendingMessageSignature: { id: string; phase?: AssistantItemPhase } | undefined;
 	const flushMessage = () => {
@@ -791,7 +788,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 			if (!pendingMessage) {
 				pendingMessage = {
 					type: "message",
-					id: signature?.id ?? makeMsgId(),
+					id: streamedId("message") ?? signature?.id ?? makeMsgId(),
 					role: "assistant",
 					status: "completed",
 					content: [],
@@ -802,9 +799,14 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 			pendingMessage.content.push({ type: "output_text", text: part.text, annotations: [] });
 		} else if (part.type === "thinking") {
 			flushMessage();
-			out.push(buildReasoningItem(part));
+			out.push(buildReasoningItem(part, streamedId("reasoning")));
 		} else if (part.type === "toolCall") {
 			flushMessage();
+			const finished = streamed?.[out.length];
+			if (finished && "call_id" in finished && finished.call_id === wireCallId(part.id)) {
+				out.push(finished);
+				continue;
+			}
 			if (part.providerMetadata?.type === "computer") {
 				out.push({
 					type: "computer_call",
@@ -824,6 +826,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					id: part.thoughtSignature ?? makeCustomCallId(),
 					call_id: wireCallId(part.id),
 					name: part.customWireName,
+					...(part.namespace ? { namespace: part.namespace } : {}),
 					input: rawInput,
 					status: "completed",
 				});
@@ -833,6 +836,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					id: part.thoughtSignature ?? makeFuncCallId(),
 					call_id: wireCallId(part.id),
 					name: part.name,
+					...(part.namespace ? { namespace: part.namespace } : {}),
 					arguments: JSON.stringify(part.arguments ?? {}),
 					status: "completed",
 				});
@@ -918,6 +922,7 @@ interface OpenFunctionCall {
 	argsText: string;
 	/** Set when the underlying ToolCall is a custom-tool emission. */
 	customWireName?: string;
+	namespace?: string;
 }
 interface OpenComputerCall {
 	kind: "computer_call";
@@ -1073,12 +1078,15 @@ export function encodeStream(
 				const itemId = tc?.thoughtSignature ?? (isCustom ? makeCustomCallId() : makeFuncCallId());
 				const callId = wireCallId(tc?.id ?? "");
 				const name = customWireName ?? tc?.name ?? "";
+				const namespace =
+					tc && typeof tc.namespace === "string" && tc.namespace.length > 0 ? tc.namespace : undefined;
 				const item = isCustom
 					? {
 							type: "custom_tool_call" as const,
 							id: itemId,
 							call_id: callId,
 							name,
+							...(namespace ? { namespace } : {}),
 							input: "",
 							status: "in_progress",
 						}
@@ -1087,6 +1095,7 @@ export function encodeStream(
 							id: itemId,
 							call_id: callId,
 							name,
+							...(namespace ? { namespace } : {}),
 							arguments: "",
 							status: "in_progress",
 						};
@@ -1100,6 +1109,7 @@ export function encodeStream(
 					name,
 					argsText: "",
 					...(isCustom ? { customWireName } : {}),
+					...(namespace ? { namespace } : {}),
 				};
 				openToolCalls.set(contentIndex, next);
 				openItemsByContentIndex.set(contentIndex, next);
@@ -1117,51 +1127,25 @@ export function encodeStream(
 					status: "completed",
 				};
 				emit("response.output_item.done", { output_index: call.outputIndex, item });
-				finishedItems.push(item);
+				finishedItems[call.outputIndex] = item;
 				openToolCalls.delete(call.contentIndex);
 				removeOpenItem(call);
 				if (state.open === call) state.open = null;
 			};
 
 			const closeFunctionCall = (call: OpenFunctionCall): void => {
+				const common = {
+					id: call.itemId,
+					call_id: call.callId ?? "",
+					...(call.namespace ? { namespace: call.namespace } : {}),
+					status: "completed" as const,
+				};
 				const text = call.argsText ?? "";
-				if (call.customWireName) {
-					const item = {
-						type: "custom_tool_call",
-						id: call.itemId,
-						call_id: call.callId ?? "",
-						name: call.customWireName,
-						input: text,
-						status: "completed",
-					};
-					emit("response.output_item.done", { output_index: call.outputIndex, item });
-					finishedItems.push({
-						type: "custom_tool_call",
-						id: call.itemId,
-						call_id: call.callId ?? "",
-						name: call.customWireName,
-						input: text,
-						status: "completed",
-					});
-				} else {
-					const item = {
-						type: "function_call",
-						id: call.itemId,
-						call_id: call.callId ?? "",
-						name: call.name ?? "",
-						arguments: text,
-						status: "completed",
-					};
-					emit("response.output_item.done", { output_index: call.outputIndex, item });
-					finishedItems.push({
-						type: "function_call",
-						id: call.itemId,
-						call_id: call.callId ?? "",
-						name: call.name ?? "",
-						arguments: text,
-						status: "completed",
-					});
-				}
+				const item: OutputItem = call.customWireName
+					? { ...common, type: "custom_tool_call", name: call.customWireName, input: text }
+					: { ...common, type: "function_call", name: call.name ?? "", arguments: text };
+				emit("response.output_item.done", { output_index: call.outputIndex, item });
+				finishedItems[call.outputIndex] = item;
 				openToolCalls.delete(call.contentIndex);
 				removeOpenItem(call);
 				if (state.open === call) state.open = null;
@@ -1179,14 +1163,14 @@ export function encodeStream(
 						...(target.signature?.phase ? { phase: target.signature.phase } : {}),
 					};
 					emit("response.output_item.done", { output_index: target.outputIndex, item });
-					finishedItems.push(item);
+					finishedItems[target.outputIndex] = item;
 					removeOpenItem(target);
 					if (state.open === target) state.open = null;
 				} else if (target.kind === "reasoning") {
 					const summary = [{ type: "summary_text" as const, text: target.reasoningText ?? "" }];
 					const item = { type: "reasoning" as const, id: target.itemId, summary };
 					emit("response.output_item.done", { output_index: target.outputIndex, item });
-					finishedItems.push(item);
+					finishedItems[target.outputIndex] = item;
 					removeOpenItem(target);
 					if (state.open === target) state.open = null;
 				} else if (target.kind === "computer_call") {
@@ -1373,6 +1357,10 @@ export function encodeStream(
 							}
 							// Promote possibly-late info from the canonical ToolCall.
 							if (tc.customWireName && !cur.customWireName) cur.customWireName = tc.customWireName;
+							if (tc.namespace) cur.namespace = tc.namespace;
+							// A signature that lands after toolcall_start (OpenRouter's encrypted
+							// Gemini details) is the item ID clients echo back; parseRequest
+							// restores it as the ToolCall's thoughtSignature.
 							if (tc.thoughtSignature) cur.itemId = tc.thoughtSignature;
 							cur.callId = wireCallId(tc.id);
 							cur.name = cur.customWireName ?? tc.name;
@@ -1438,9 +1426,8 @@ export function encodeStream(
 				closeAllOpenItems();
 				const message = finalMessage ?? ((await events.result().catch(() => null)) as AssistantMessage | null);
 
-				// Build the canonical output from the final message so non-streaming
-				// readers see the exact same shape they'd get from encodeResponse().
-				const items = message ? buildOutputItems(message) : finishedItems;
+				// Preserve final-only metadata without minting new IDs for streamed items.
+				const items = message ? buildOutputItems(message, finishedItems) : finishedItems;
 				const usage = message ? buildUsage(message) : null;
 				const status = message ? responseStatusForStopReason(message) : "completed";
 				const terminalEvent =
