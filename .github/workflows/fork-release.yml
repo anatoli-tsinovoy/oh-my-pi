@@ -1,0 +1,82 @@
+name: Fork release
+
+on:
+   push:
+      branches: [trunk]
+
+permissions:
+   contents: read
+
+jobs:
+   build:
+      if: github.repository == 'anatoli-tsinovoy/oh-my-pi' && !github.event.deleted
+      strategy:
+         fail-fast: false
+         matrix:
+            target: [linux-x64, darwin-arm64]
+      runs-on: ubuntu-22.04
+      env:
+         RELEASE_TARGETS: ${{ matrix.target }}
+         BINARY: packages/coding-agent/binaries/omp-${{ matrix.target }}
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - run: bun install --frozen-lockfile
+         - name: Install Bazelisk
+           working-directory: ${{ runner.temp }}
+           run: |
+              curl -fsSL --retry 3 -o bazelisk https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-amd64
+              echo "5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992  bazelisk" | sha256sum -c -
+              chmod +x bazelisk
+              echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+         - name: Build target addon
+           run: bun scripts/bazel-natives.ts "$RELEASE_TARGETS" --dest packages/natives/native -- --config=ci
+         - name: Sign Apple Silicon addon before embedding
+           if: matrix.target == 'darwin-arm64'
+           run: bash scripts/ci-macos-sign.sh packages/natives/native/pi_natives.darwin-arm64.node
+         - run: bun run ci:release:build-binaries
+         - name: Sign and inspect Apple Silicon binary
+           if: matrix.target == 'darwin-arm64'
+           run: |
+              bash scripts/ci-macos-sign.sh "$BINARY"
+              file -b "$BINARY" | grep -E '^Mach-O 64-bit .*arm64'
+         - name: Smoke-test Linux binary
+           if: matrix.target == 'linux-x64'
+           run: |
+              export HOME="$RUNNER_TEMP/omp-home" XDG_DATA_HOME="$RUNNER_TEMP/omp-data"
+              "$BINARY" --version
+              "$BINARY" --smoke-test
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: binary-${{ matrix.target }}
+              path: ${{ env.BINARY }}
+              if-no-files-found: error
+              compression-level: 0
+              retention-days: 1
+              overwrite: true
+
+   publish:
+      needs: build
+      runs-on: ubuntu-24.04
+      permissions:
+         contents: write
+      steps:
+         - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              pattern: binary-*
+              merge-multiple: true
+         - name: Publish both binaries and checksums
+           env:
+              GH_TOKEN: ${{ github.token }}
+           run: |
+              set -euo pipefail
+              assets=(omp-darwin-arm64 omp-linux-x64)
+              sha256sum "${assets[@]}" > SHA256SUMS.txt
+              tag="trunk-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+                --title "omp $tag" --notes "Built from $GITHUB_SHA. The macOS binary is ad-hoc signed, not notarized." \
+                "${assets[@]}" SHA256SUMS.txt
